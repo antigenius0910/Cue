@@ -9,17 +9,15 @@
 //
 // The env file is gitignored (*.local) and only read by `vite dev`, so
 // `npm run build` / `npm run pack` never bake keys into the bundle. The
-// prompt is tracked: it is the product, and its history is worth keeping.
+// prompt is tracked and also ships in packaged builds as Custom mode's
+// default; the seed exists so an edit on the Mac replaces what the phone
+// has stored.
 // A seed that is present overwrites what's on the phone every load, which
 // makes "edit the prompt on the Mac, let the phone reload" the iteration loop.
 
 import { setCustomPrompt, setDirectKeys, setMode } from './storage'
 
-const promptFiles = import.meta.glob<string>('../prompts/conflict-coach.txt', {
-  query: '?raw',
-  import: 'default',
-  eager: true,
-})
+import coachPrompt from '../prompts/conflict-coach.txt?raw'
 
 export async function applyDevSeed(): Promise<void> {
   // MODE rather than DEV: vitest also sets DEV, and tests must not pick up
@@ -35,7 +33,7 @@ export async function applyDevSeed(): Promise<void> {
     console.log('[cue:dev-seed] provider keys seeded from .env.development.local')
   }
 
-  const prompt = (Object.values(promptFiles)[0] ?? '').trim()
+  const prompt = coachPrompt.trim()
   if (prompt) {
     await setCustomPrompt(prompt)
     await setMode('custom')

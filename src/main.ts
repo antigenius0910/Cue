@@ -36,6 +36,7 @@ import {
 import { createBestTransport, setTransportLogger, type CueFetchLog, type CueTransport, type TranscriptEvent } from './transport'
 import { keyLooksValid } from './providers'
 import { applyDevSeed } from './dev-seed'
+import coachPrompt from '../prompts/conflict-coach.txt?raw'
 import { devLog } from './dev-log'
 import { devRole, devSwipeSpeaker, installDevTalkKey } from './dev-talk-key'
 import {
@@ -940,7 +941,7 @@ async function maybeRequestSuggestions(): Promise<void> {
   lastSuggestionAt = Date.now()
   sessionSuggestionCount += 1
   try {
-    const customPrompt = currentMode === 'custom' ? await getCustomPrompt() : undefined
+    const customPrompt = currentMode === 'custom' ? (await getCustomPrompt()) || coachPrompt : undefined
     const result = await transport.requestSuggestions({
       mode: currentMode,
       transcript: liveTranscript,
@@ -1187,7 +1188,9 @@ async function bootstrap(): Promise<void> {
   }
   const persistedMode = await getMode()
   if (persistedMode) currentMode = persistedMode
-  customPromptInput.value = await getCustomPrompt()
+  // An install that has never saved a prompt runs the bundled conflict coach,
+  // and shows it here so it can be read and edited on the phone.
+  customPromptInput.value = (await getCustomPrompt()) || coachPrompt
   const wUrl = await getWorkerUrl()
   const wTok = await getWorkerToken()
   workerUrlInput.value = wUrl

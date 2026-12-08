@@ -112,4 +112,7 @@ export function nextMode(current: ModeId): ModeId {
   return MODES[next]!.id
 }
 
-export const DEFAULT_MODE: ModeId = 'date'
+// A fresh install's mode. Packaged builds of this fork set it to 'custom'
+// (.env.production) so the conflict coach is what opens.
+const envMode = import.meta.env.VITE_DEFAULT_MODE
+export const DEFAULT_MODE: ModeId = MODES.some(m => m.id === envMode) ? (envMode as ModeId) : 'date'
