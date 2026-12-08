@@ -7,12 +7,14 @@
 // against real glasses + a real deployed Worker — covered manually).
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createTransport } from '../src/transport'
+import { createDirectTransport, createTransport, setTransportLogger, type CueFetchLog, type TransportIssue } from '../src/transport'
+import { ANTHROPIC_MESSAGES_URL } from '../src/providers'
 
 const ORIGINAL_FETCH = globalThis.fetch
 
 afterEach(() => {
   globalThis.fetch = ORIGINAL_FETCH
+  setTransportLogger(null)
   vi.restoreAllMocks()
 })
 
@@ -182,5 +184,58 @@ describe('createTransport', () => {
     })
     const body = JSON.parse(fetchSpy.mock.calls[0]![1]!.body as string)
     expect(body.customPrompt).toBe('You are a butler...')
+  })
+})
+
+describe('direct transport key checks and suggest logging', () => {
+  const keys = { deepgramKey: 'dg', llmProvider: 'anthropic' as const, llmKey: 'sk-ant-revoked' }
+
+  it('reports a rejected LLM key right after the session starts, without waiting for a cue', async () => {
+    const urls: string[] = []
+    globalThis.fetch = vi.fn(async (url: string) => {
+      urls.push(url)
+      if (url.startsWith('https://api.anthropic.com/')) return new Response('invalid x-api-key', { status: 401 })
+      return new Response(JSON.stringify({}), { status: 200 })
+    }) as unknown as typeof fetch
+    const issues: TransportIssue[] = []
+    const t = createDirectTransport(keys)
+    await t.startMicSession(() => {}, i => issues.push(i))
+    await vi.waitFor(() => expect(issues).toHaveLength(1))
+    expect(issues[0]).toEqual({
+      source: 'llm', origin: 'key-check', status: 401,
+      message: 'Anthropic rejected the API key. Check the Anthropic key in phone settings.',
+    })
+    expect(urls).not.toContain(ANTHROPIC_MESSAGES_URL)
+    await t.endMicSession()
+  })
+
+  it('logs every suggest call, ok or failed, with its status', async () => {
+    const log: CueFetchLog[] = []
+    setTransportLogger(e => log.push(e))
+    let status = 200
+    globalThis.fetch = vi.fn(async () => status === 200
+      ? new Response(JSON.stringify({ content: [{ text: '1. Hi' }] }), { status })
+      : new Response('{"error":{"message":"Your credit balance is too low"}}', { status })) as unknown as typeof fetch
+    const t = createDirectTransport(keys)
+
+    expect(await t.requestSuggestions({ mode: 'date', transcript: 'hi' })).toEqual({ ok: true, suggestions: ['Hi'] })
+    status = 400
+    const failed = await t.requestSuggestions({ mode: 'date', transcript: 'hi' })
+    expect(failed).toMatchObject({ ok: false, status: 400 })
+
+    expect(log.map(e => ({ url: e.url, status: e.status, ok: e.ok }))).toEqual([
+      { url: ANTHROPIC_MESSAGES_URL, status: 200, ok: true },
+      { url: ANTHROPIC_MESSAGES_URL, status: 400, ok: false },
+    ])
+    expect(log[1]!.error).toMatch(/no credit/)
+    expect(log.every(e => typeof e.ms === 'number')).toBe(true)
+  })
+
+  it('a Worker suggest failure carries its HTTP status, and a network failure carries null', async () => {
+    globalThis.fetch = vi.fn(async () => new Response('nope', { status: 401 })) as unknown as typeof fetch
+    const t = createTransport('https://cue.example.workers.dev', 'secret')
+    expect(await t.requestSuggestions({ mode: 'date', transcript: 'hi' })).toMatchObject({ ok: false, status: 401 })
+    globalThis.fetch = vi.fn(async () => { throw new TypeError('Failed to fetch') }) as unknown as typeof fetch
+    expect(await t.requestSuggestions({ mode: 'date', transcript: 'hi' })).toMatchObject({ ok: false, status: null })
   })
 })

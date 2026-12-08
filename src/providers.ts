@@ -97,24 +97,72 @@ export function wavWrap(pcm: Uint8Array, sampleRate = SAMPLE_RATE): Uint8Array {
   return new Uint8Array(buffer)
 }
 
-/** Loose format hints for the settings page. Never blocks saving: providers
- *  change key formats, and the first real call is the actual validation. */
-export function keyLooksValid(kind: KeyKind, key: string): boolean {
-  const k = key.trim()
-  if (!k) return false
-  if (kind === 'deepgram') return /^[0-9a-f]{40}$/i.test(k)
-  if (kind === 'anthropic') return k.startsWith('sk-ant-') && k.length > 20
-  if (kind === 'openai') return k.startsWith('sk-') && k.length > 20
-  return false
-}
+export const PROVIDER_NAMES: Record<KeyKind, string> = { deepgram: 'Deepgram', anthropic: 'Anthropic', openai: 'OpenAI' }
 
 export function explainProviderHttp(kind: KeyKind, status: number, body: string): string {
-  const who = kind === 'deepgram' ? 'Deepgram' : kind === 'anthropic' ? 'Anthropic' : 'OpenAI'
+  const who = PROVIDER_NAMES[kind]
   if (status === 401 || status === 403) return `${who} rejected the API key. Check the ${who} key in phone settings.`
-  if (status === 402) return `${who} says the account has no credit. Add billing on your ${who} account.`
+  // Anthropic reports an empty balance as a 400 whose body says so, not a 402.
+  if (status === 402 || /credit balance/i.test(body)) return `${who} says the account has no credit. Add billing on your ${who} account.`
   if (status === 429) return `${who} rate-limited or out of quota. Slow down or check your ${who} usage.`
   if (status >= 500) return `${who} server error (${status}): ${body.slice(0, 100)}`
   return `${who} HTTP ${status}: ${body.slice(0, 120)}`
+}
+
+/** Glasses-sized label for a provider or Worker failure. The full sentence
+ *  from explainProviderHttp is right for the phone and far too long for a
+ *  576px line. */
+export function alertLabel(status: number | null, error: string): string {
+  if (status === 401 || status === 403) return 'key rejected'
+  if (status === 402 || /credit balance|no credit/i.test(error)) return 'no credit'
+  if (status === 429) return 'rate limited'
+  if (status === 404 || status === 405) return 'bad URL'
+  if (status === null) return 'no connection'
+  if (status >= 500) return 'server error'
+  return `HTTP ${status}`
+}
+
+function deepgramListenInit(pcm: Uint8Array, deepgramKey: string): RequestInit {
+  return {
+    method: 'POST',
+    headers: { Authorization: `Token ${deepgramKey}`, 'Content-Type': 'audio/wav' },
+    body: new Blob([toArrayBuffer(wavWrap(pcm))], { type: 'audio/wav' }),
+  }
+}
+
+function anthropicHeaders(apiKey: string): Record<string, string> {
+  return {
+    'x-api-key': apiKey,
+    'anthropic-version': '2023-06-01',
+    'anthropic-dangerous-direct-browser-access': 'true',
+  }
+}
+
+export type KeyCheck =
+  | { kind: KeyKind; ok: true }
+  | { kind: KeyKind; ok: false; status: number | null; error: string }
+
+// The cheapest request each provider both authenticates and allows from a
+// browser. Deepgram's /v1/projects and /v1/auth/token reject CORS preflight,
+// so its probe is a 0.25 s silent clip on the same /v1/listen route the
+// session uses.
+const KEY_PROBES: Record<KeyKind, (key: string) => { url: string; init: RequestInit }> = {
+  deepgram: key => ({ url: DEEPGRAM_LISTEN_URL, init: deepgramListenInit(new Uint8Array(8000), key) }),
+  anthropic: key => ({ url: `${ANTHROPIC_ORIGIN}/v1/models?limit=1`, init: { method: 'GET', headers: anthropicHeaders(key) } }),
+  openai: key => ({ url: `${OPENAI_ORIGIN}/v1/models`, init: { method: 'GET', headers: { Authorization: `Bearer ${key}` } } }),
+}
+
+export async function checkKey(kind: KeyKind, key: string, fetchImpl: FetchLike = fetch): Promise<KeyCheck> {
+  const { url, init } = KEY_PROBES[kind](key.trim())
+  try {
+    const resp = await fetchImpl(url, init)
+    if (resp.ok) return { kind, ok: true }
+    const txt = await resp.text().catch(() => '')
+    return { kind, ok: false, status: resp.status, error: explainProviderHttp(kind, resp.status, txt) }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    return { kind, ok: false, status: null, error: `Network failure: ${msg.slice(0, 120)}` }
+  }
 }
 
 export async function transcribeDirect(
@@ -123,12 +171,7 @@ export async function transcribeDirect(
   fetchImpl: FetchLike = fetch,
 ): Promise<TranscribeResult> {
   try {
-    const body = new Blob([toArrayBuffer(wavWrap(pcm))], { type: 'audio/wav' })
-    const resp = await fetchImpl(DEEPGRAM_LISTEN_URL, {
-      method: 'POST',
-      headers: { Authorization: `Token ${deepgramKey}`, 'Content-Type': 'audio/wav' },
-      body,
-    })
+    const resp = await fetchImpl(DEEPGRAM_LISTEN_URL, deepgramListenInit(pcm, deepgramKey))
     if (!resp.ok) {
       const txt = await resp.text().catch(() => '')
       return { ok: false, status: resp.status, error: explainProviderHttp('deepgram', resp.status, txt) }
@@ -197,12 +240,7 @@ export async function suggestDirect(
         url: ANTHROPIC_MESSAGES_URL,
         init: {
           method: 'POST',
-          headers: {
-            'x-api-key': apiKey,
-            'anthropic-version': '2023-06-01',
-            'anthropic-dangerous-direct-browser-access': 'true',
-            'Content-Type': 'application/json',
-          },
+          headers: { ...anthropicHeaders(apiKey), 'Content-Type': 'application/json' },
           body: JSON.stringify({
             model: DIRECT_MODELS.anthropic, max_tokens: 200, system: systemPrompt,
             messages: [{ role: 'user', content: userContent }],

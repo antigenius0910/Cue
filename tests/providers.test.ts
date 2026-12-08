@@ -4,7 +4,7 @@
 
 import { describe, expect, it, vi } from 'vitest'
 import {
-  wavWrap, keyLooksValid, explainProviderHttp, transcribeDirect, suggestDirect,
+  wavWrap, checkKey, explainProviderHttp, transcribeDirect, suggestDirect,
   buildSystemPrompt, parseNumberedList, DEEPGRAM_LISTEN_URL, ANTHROPIC_MESSAGES_URL, OPENAI_CHAT_URL,
   PROVIDER_ORIGINS, type FetchLike,
 } from '../src/providers'
@@ -38,15 +38,47 @@ describe('wavWrap', () => {
   })
 })
 
-describe('keyLooksValid', () => {
-  it('recognises each provider’s shape and rejects blanks', () => {
-    expect(keyLooksValid('deepgram', 'a'.repeat(40))).toBe(true)
-    expect(keyLooksValid('deepgram', 'not-a-key')).toBe(false)
-    expect(keyLooksValid('anthropic', 'sk-ant-' + 'x'.repeat(30))).toBe(true)
-    expect(keyLooksValid('openai', 'sk-' + 'x'.repeat(30))).toBe(true)
-    expect(keyLooksValid('openai', 'sk-ant-' + 'x'.repeat(30))).toBe(true) // an Anthropic key still has the sk- prefix; not our job to block
-    expect(keyLooksValid('anthropic', '')).toBe(false)
-    expect(keyLooksValid('deepgram', '   ')).toBe(false)
+describe('checkKey', () => {
+  it('probes each provider with the cheapest browser-allowed request it authenticates', async () => {
+    const { f, calls } = mockFetch(() => jsonResponse(200, {}))
+    expect(await checkKey('deepgram', ' dg-key ', f)).toEqual({ kind: 'deepgram', ok: true })
+    expect(await checkKey('anthropic', 'sk-ant-x', f)).toEqual({ kind: 'anthropic', ok: true })
+    expect(await checkKey('openai', 'sk-x', f)).toEqual({ kind: 'openai', ok: true })
+
+    const [dg, ant, oai] = calls
+    expect(dg!.url).toBe(DEEPGRAM_LISTEN_URL)
+    expect(dg!.init!.method).toBe('POST')
+    expect(dg!.init!.headers).toEqual({ Authorization: 'Token dg-key', 'Content-Type': 'audio/wav' })
+    expect((dg!.init!.body as Blob).size).toBe(44 + 8000)
+
+    expect(ant!.url).toBe('https://api.anthropic.com/v1/models?limit=1')
+    expect(ant!.init!.method).toBe('GET')
+    expect(ant!.init!.headers).toEqual({
+      'x-api-key': 'sk-ant-x',
+      'anthropic-version': '2023-06-01',
+      'anthropic-dangerous-direct-browser-access': 'true',
+    })
+
+    expect(oai!.url).toBe('https://api.openai.com/v1/models')
+    expect(oai!.init!.method).toBe('GET')
+    expect(oai!.init!.headers).toEqual({ Authorization: 'Bearer sk-x' })
+  })
+
+  it('reports a rejected key with the provider explanation, and a thrown fetch as a network failure', async () => {
+    const bad = await checkKey('anthropic', 'k', mockFetch(() => new Response('invalid x-api-key', { status: 401 })).f)
+    expect(bad).toEqual({
+      kind: 'anthropic', ok: false, status: 401,
+      error: 'Anthropic rejected the API key. Check the Anthropic key in phone settings.',
+    })
+    const down = await checkKey('openai', 'k', async () => { throw new TypeError('Load failed') })
+    expect(down).toEqual({ kind: 'openai', ok: false, status: null, error: 'Network failure: Load failed' })
+  })
+
+  it('reads Anthropic’s out-of-credit 400 as no credit, not a generic HTTP error', async () => {
+    const body = '{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}'
+    const r = await checkKey('anthropic', 'k', mockFetch(() => new Response(body, { status: 400 })).f)
+    expect(r).toMatchObject({ ok: false, status: 400 })
+    expect((r as { error: string }).error).toMatch(/Anthropic says the account has no credit/)
   })
 })
 

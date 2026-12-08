@@ -33,8 +33,11 @@ import {
   setWorkerToken,
   setWorkerUrl,
 } from './storage'
-import { createBestTransport, setTransportLogger, type CueFetchLog, type CueTransport, type TranscriptEvent } from './transport'
-import { keyLooksValid } from './providers'
+import {
+  createBestTransport, setTransportLogger, KEY_SOURCE,
+  type CueFetchLog, type CueTransport, type TranscriptEvent, type TransportIssue,
+} from './transport'
+import { alertLabel, checkKey, PROVIDER_NAMES, type KeyKind } from './providers'
 import { applyDevSeed } from './dev-seed'
 import coachPrompt from '../prompts/conflict-coach.txt?raw'
 import { devLog } from './dev-log'
@@ -107,7 +110,7 @@ let autoPausedReason = ''
 let showDebugOverlay = false  // diagnostic stats line on glasses
 let wearerSpeakerId = DEFAULT_WEARER_SPEAKER_ID  // -1 = none / no filter
 
-// Live transport health, so a failing session is visible instead of silent.
+// Live pipeline health, so a failing session is visible instead of silent.
 //
 // Per-chunk errors used to go only to console.warn, and the glasses `err:` line
 // is gated behind the diagnostic overlay, which is OFF by default. That made
@@ -115,25 +118,36 @@ let wearerSpeakerId = DEFAULT_WEARER_SPEAKER_ID  // -1 = none / no filter
 // conversation — indistinguishable from nobody talking: every chunk 429s, the
 // last suggestion stays on screen, and the wearer assumes it is just quiet.
 //
-// One transient blip is not worth alarming about (the next chunk usually
-// succeeds), so the banner only appears after CHUNK_FAIL_ALERT_AT consecutive
-// failures and clears on the first success.
+// A bad LLM key is worse still: the LLM is only called after the other person
+// speaks, so it fails late and rarely.
+//
+// One transient chunk blip is not worth alarming about (the next chunk usually
+// succeeds), so a chunk failure only raises the banner after
+// CHUNK_FAIL_ALERT_AT consecutive failures and clears on the first success.
+// A failed key check or suggestion call raises it at once.
 const CHUNK_FAIL_ALERT_AT = 2
 let consecutiveChunkFailures = 0
-let transportAlert: string | null = null
+const alerts = new Map<TransportIssue['source'], string>()
+const ISSUE_PART: Record<TransportIssue['source'], string> = { stt: 'Transcription', llm: 'Suggestions' }
 
-/** Compact, glasses-sized label for a transport error. The full sentence from
- *  transport's explainHttp is right for the phone and far too long for a
- *  576px line. */
-function shortTransportAlert(msg: string): string {
-  const m = /HTTP (\d+)/.exec(msg)
-  const status = m ? Number(m[1]) : null
-  if (status === 401 || status === 403) return 'key rejected'
-  if (status === 429) return 'rate limited'
-  if (status === 404 || status === 405) return 'worker URL wrong'
-  if (status !== null && status >= 500) return 'worker error'
-  if (/network/i.test(msg)) return 'no connection'
-  return 'transcribe failing'
+function raiseIssue(issue: TransportIssue): void {
+  // eslint-disable-next-line no-console
+  console.warn(`[cue] ${issue.source} ${issue.origin} error:`, issue.message)
+  devLog('error', `${issue.source} ${issue.origin}: ${issue.message}`)
+  if (issue.origin === 'chunk') {
+    consecutiveChunkFailures += 1
+    if (consecutiveChunkFailures < CHUNK_FAIL_ALERT_AT) return
+  }
+  alerts.set(issue.source, alertLabel(issue.status, issue.message))
+  status.style.color = '#c00'
+  status.textContent = `${ISSUE_PART[issue.source]} failing — ${issue.message}`
+  void paint()
+}
+
+function clearAlert(source: TransportIssue['source']): void {
+  if (!alerts.delete(source) || alerts.size > 0) return
+  status.style.color = ''
+  status.textContent = micOn ? 'Listening.' : ''
 }
 // v0.4.2: when true, the next non-empty utterance's speaker is anchored
 // as wearer + the flag is cleared. Set by phone-side "Calibrate me".
@@ -539,11 +553,11 @@ function renderGlasses(): string {
   // Transport failure banner. Deliberately NOT gated on showDebugOverlay:
   // this is the difference between "nobody is talking" and "your key expired",
   // and the wearer cannot tell those apart from the display alone.
-  if (transportAlert) {
+  for (const [source, label] of alerts) {
     // Plain ASCII on purpose: '⚠' (U+26A0) measures 4px in the firmware font,
     // i.e. it is missing and would draw as a box — the very bug this banner
     // exists to make visible.
-    heard.push(`ERR ${transportAlert}`)
+    heard.push(`ERR ${source.toUpperCase()} ${label}`)
   }
   // Diagnostic stats — gated on showDebugOverlay. Default OFF; toggle
   // on via phone-side "Show diagnostic overlay on glasses." Same info
@@ -709,27 +723,15 @@ async function startRealSession(): Promise<void> {
   lastTranscript = ''
   lastRequestedTranscript = ''
   lastSuggestionAt = 0
+  alerts.clear()
+  consecutiveChunkFailures = 0
   // Transport now uses chunked HTTP POST instead of WebSocket (the WebView
   // blocks outbound WS handshakes — see transport.ts header comment).
-  // startMicSession throws on worker-unreachable / probe-failed; per-chunk
-  // network blips during the session come back via the onError callback.
+  // startMicSession throws on worker-unreachable / probe-failed; bad keys and
+  // per-chunk failures during the session come back via raiseIssue, which
+  // never kills the session: the next chunk still has a chance.
   try {
-    await transport.startMicSession(onTranscriptFrame, msg => {
-      // Per-chunk transport error mid-session. Don't kill the session — the
-      // next chunk still has a chance — but do NOT let it fail silently.
-      // eslint-disable-next-line no-console
-      console.warn('[cue] transcribe error:', msg)
-      devLog('error', `transcribe: ${msg}`)
-      consecutiveChunkFailures += 1
-      if (consecutiveChunkFailures >= CHUNK_FAIL_ALERT_AT) {
-        transportAlert = shortTransportAlert(msg)
-        if (status) {
-          status.style.color = '#c00'
-          status.textContent = `Transcription failing — ${msg}`
-        }
-        void even?.render(renderGlasses())
-      }
-    })
+    await transport.startMicSession(onTranscriptFrame, raiseIssue)
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     lastTranscript = `(real-mode unavailable: ${msg.slice(0, 80)})`
@@ -763,14 +765,8 @@ async function startRealSession(): Promise<void> {
 function onTranscriptFrame(e: TranscriptEvent): void {
   // A frame arrived, so the pipeline is healthy again — clear any failure
   // banner. Recovery must be as visible as the failure was.
-  if (consecutiveChunkFailures > 0 || transportAlert !== null) {
-    consecutiveChunkFailures = 0
-    transportAlert = null
-    if (status) {
-      status.style.color = ''
-      status.textContent = 'Listening.'
-    }
-  }
+  consecutiveChunkFailures = 0
+  clearAlert('stt')
   // v0.4.0: prefer per-speaker utterances when available so we can show
   // [A]/[B] labels and exclude the wearer's own words from the suggestion
   // prompt. Falls back to whole-chunk text when the worker / Deepgram
@@ -936,6 +932,7 @@ async function maybeRequestSuggestions(): Promise<void> {
     })
     devLog('suggest', { mode: currentMode, ms: Date.now() - lastSuggestionAt, transcript: lastRequestedTranscript, result })
     if (result.ok) {
+      clearAlert('llm')
       // A lone "-" is a custom prompt's way of saying "no change": keep the
       // current cue on the lens rather than blanking it.
       const fresh = result.suggestions.filter(s => s.trim() !== '-')
@@ -947,10 +944,11 @@ async function maybeRequestSuggestions(): Promise<void> {
       while (recentSuggestionsRing.length > RECENT_SUGGESTIONS_CAP) {
         recentSuggestionsRing.shift()
       }
+      await paint()
     } else {
-      suggestions = [`(LLM error: ${result.error.slice(0, 40)})`]
+      // The last good cue stays on the lens; the banner says the LLM is down.
+      raiseIssue({ source: 'llm', origin: 'suggest', status: result.status, message: result.error })
     }
-    await paint()
   } finally {
     suggestionInFlight = false
   }
@@ -1110,18 +1108,25 @@ saveKeysBtn.addEventListener('click', async () => {
   directKeys = { deepgramKey: deepgramKeyInput.value.trim(), llmProvider: provider, llmKey: llmKeyInput.value.trim() }
   await setDirectKeys(directKeys)
   rebuildTransport(workerUrlInput.value, workerTokenInput.value)
-  // Format hints only; the first real call is the actual validation.
-  const hints: string[] = []
-  if (directKeys.deepgramKey && !keyLooksValid('deepgram', directKeys.deepgramKey)) hints.push('Deepgram key does not look like a 40-character key')
-  if (directKeys.llmKey && !keyLooksValid(provider, directKeys.llmKey)) hints.push(`${provider === 'anthropic' ? 'Anthropic' : 'OpenAI'} key does not look like one`)
-  const complete = !!directKeys.deepgramKey && !!directKeys.llmKey
-  keysStatus.style.color = hints.length ? '#b60' : '#2a2'
-  keysStatus.textContent = !complete
-    ? 'Saved. Both keys are needed for live mode (Worker or mock will run).'
-    : hints.length
-      ? `Saved, but: ${hints.join('; ')}. Live mode will try anyway.`
-      : 'Saved. Live STT + LLM with your keys on next mic session.'
-  window.setTimeout(() => { keysStatus.textContent = '' }, 6000)
+  void paint()
+  const incomplete = 'Both keys are needed for live mode (Worker or mock will run).'
+  const pairs: Array<[KeyKind, string]> = [['deepgram', directKeys.deepgramKey], [provider, directKeys.llmKey]]
+  const keyed = pairs.filter(([, key]) => key)
+  if (keyed.length === 0) {
+    keysStatus.style.color = '#2a2'
+    keysStatus.textContent = `Saved. ${incomplete}`
+    return
+  }
+  keysStatus.style.color = ''
+  keysStatus.textContent = 'Checking keys…'
+  const checks = await Promise.all(keyed.map(([kind, key]) => checkKey(kind, key)))
+  for (const c of checks) if (c.ok) clearAlert(KEY_SOURCE[c.kind])
+  const allOk = checks.every(c => c.ok)
+  const summary = checks
+    .map(c => c.ok ? `${PROVIDER_NAMES[c.kind]} OK` : `${PROVIDER_NAMES[c.kind]}: ${c.error}`)
+    .join(' · ')
+  keysStatus.style.color = allOk ? '#2a2' : '#c00'
+  keysStatus.textContent = keyed.length < 2 ? `${summary} · ${incomplete}` : summary
   void paint()
 })
 

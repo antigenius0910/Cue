@@ -115,7 +115,10 @@ async function bootMocked(initialStorage: Record<string, string> = {}) {
   await new Promise(r => setTimeout(r, 60))
 }
 
+const ORIGINAL_FETCH = globalThis.fetch
+
 afterEach(() => {
+  globalThis.fetch = ORIGINAL_FETCH
   document.body.innerHTML = ''
   vi.doUnmock('../src/even')
   vi.useRealTimers()
@@ -246,5 +249,36 @@ describe('Cue plugin with mocked bridge', () => {
     // It re-renders the same content — render is idempotent on identical
     // text, but the handler should fire without throwing.
     expect(fake.lastRender()).toBe(before)
+  })
+
+  it('a revoked LLM key shows ERR LLM on the lens as soon as the mic starts', async () => {
+    globalThis.fetch = (async (url: string) => url.startsWith('https://api.anthropic.com/')
+      ? new Response('{"error":{"type":"authentication_error"}}', { status: 401 })
+      : new Response('{}', { status: 200 })) as unknown as typeof fetch
+    await bootMocked({
+      'cue:privacy-agreed:v1': '1',
+      'cue:deepgram-key:v1': 'dg-key',
+      'cue:llm-provider:v1': 'anthropic',
+      'cue:llm-key:v1': 'sk-ant-revoked',
+    })
+    fake.invokeTap('glasses')
+    await vi.waitFor(() => expect(fake.lastRender()).toContain('ERR LLM key rejected'))
+    expect(fake.lastRender()).toMatch(/LIVE/)
+    expect(fake.lastRender()).not.toContain('ERR STT')
+    expect(fake.lastRender()).not.toContain('(LLM error')
+    expect(document.querySelector('#status')!.textContent).toMatch(/^Suggestions failing — Anthropic rejected the API key/)
+  })
+
+  it('Save keys checks each key and names the one that failed', async () => {
+    globalThis.fetch = (async (url: string) => url.startsWith('https://api.anthropic.com/')
+      ? new Response('Your credit balance is too low to access the Anthropic API.', { status: 400 })
+      : new Response('{}', { status: 200 })) as unknown as typeof fetch
+    await bootMocked({ 'cue:privacy-agreed:v1': '1' })
+    document.querySelector<HTMLInputElement>('#deepgram-key')!.value = 'dg-key'
+    document.querySelector<HTMLInputElement>('#llm-key')!.value = 'sk-ant-broke'
+    document.querySelector<HTMLButtonElement>('#save-keys')!.click()
+    const keysStatus = document.querySelector<HTMLElement>('#keys-status')!
+    await vi.waitFor(() => expect(keysStatus.textContent).toBe('Deepgram OK · Anthropic: Anthropic says the account has no credit. Add billing on your Anthropic account.'))
+    expect(keysStatus.style.color).toBe('rgb(204, 0, 0)')
   })
 })
