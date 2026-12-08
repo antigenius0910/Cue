@@ -100,6 +100,8 @@ interface FakeFetchOpts {
   utterancesQueue?: Array<Array<{ speaker: number; text: string; confidence?: number }>>
   /** Suggestions to return on /suggest. Defaults to a static triple. */
   suggestions?: string[]
+  /** HTTP status /suggest answers with. Defaults to 200. */
+  suggestStatus?: number
   /** Captures every transcribe + suggest call so tests can assert. */
   calls?: Array<{ url: string; method: string; body?: unknown; bytes?: number }>
 }
@@ -132,6 +134,7 @@ function installFakeFetch(opts: FakeFetchOpts): void {
     if (url.endsWith('/suggest')) {
       const body = init?.body ? JSON.parse(init.body as string) : null
       opts.calls?.push({ url, method, body })
+      if (opts.suggestStatus && opts.suggestStatus !== 200) return new Response('nope', { status: opts.suggestStatus })
       return new Response(
         JSON.stringify({ ok: true, suggestions }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -393,5 +396,26 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     expect(fake.lastRender()).toMatch(/\[B \(you\)\] this is me speaking/)
     // And the wearer-speaker-id should have been persisted.
     expect(await fake.runtime.getStorage('cue:wearer-speaker-id:v1')).toBe('1')
+  })
+
+  it('a failed /suggest raises ERR LLM instead of printing the error as a cue', async () => {
+    const calls: FakeFetchOpts['calls'] = []
+    installFakeFetch({
+      calls,
+      suggestStatus: 401,
+      utterancesQueue: [[{ speaker: 1, text: 'tell me about the meeting.' }]],
+    })
+    await bootMocked({
+      'cue:privacy-agreed:v1': '1',
+      'cue:worker-url:v1': 'https://cue-test.workers.dev',
+      'cue:worker-token:v1': 'test-bearer',
+    })
+    fake.invokeTap('glasses')
+    await new Promise(r => setTimeout(r, 50))
+    fake.pumpFrames(10, 10_000)
+    await vi.waitFor(() => expect(calls!.some(c => c.url.endsWith('/suggest'))).toBe(true))
+    await vi.waitFor(() => expect(fake.lastRender()).toContain('ERR LLM key rejected'))
+    expect(fake.lastRender()).not.toContain('LLM error')
+    expect(fake.lastRender()).toMatch(/tell me about the meeting/)
   })
 })

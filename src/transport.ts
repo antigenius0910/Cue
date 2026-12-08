@@ -24,8 +24,8 @@
 // and main.ts falls back to mock-mode suggestions.
 
 import {
-  transcribeDirect, suggestDirect, buildSystemPrompt, DEEPGRAM_LISTEN_URL,
-  ANTHROPIC_MESSAGES_URL, OPENAI_CHAT_URL, toArrayBuffer, type DirectKeys,
+  transcribeDirect, suggestDirect, buildSystemPrompt, checkKey, DEEPGRAM_LISTEN_URL,
+  ANTHROPIC_MESSAGES_URL, OPENAI_CHAT_URL, toArrayBuffer, type DirectKeys, type KeyKind, type SuggestResult,
 } from './providers'
 
 export interface TranscriptUtterance {
@@ -48,9 +48,20 @@ export interface TranscriptEvent {
   selfShare: number | null
 }
 
+/** A failure in one half of the pipeline. `message` is the full phone-facing
+ *  sentence; `status` is null for a network failure. */
+export interface TransportIssue {
+  source: 'stt' | 'llm'
+  origin: 'key-check' | 'chunk' | 'suggest'
+  status: number | null
+  message: string
+}
+
+export const KEY_SOURCE: Record<KeyKind, TransportIssue['source']> = { deepgram: 'stt', anthropic: 'llm', openai: 'llm' }
+
 export interface CueTransport {
   ready: boolean
-  startMicSession: (onTranscript: (e: TranscriptEvent) => void, onError: (msg: string) => void) => Promise<void>
+  startMicSession: (onTranscript: (e: TranscriptEvent) => void, onIssue: (i: TransportIssue) => void) => Promise<void>
   sendAudioFrame: (frame: Uint8Array, role?: string) => void
   endMicSession: () => Promise<void>
   requestSuggestions: (params: {
@@ -59,7 +70,7 @@ export interface CueTransport {
     customPrompt?: string
     /** v0.4.2: rolling list of recent suggestions; worker adds a "don't repeat these" instruction to the LLM prompt. */
     recentSuggestions?: string[]
-  }) => Promise<{ ok: true; suggestions: string[] } | { ok: false; error: string }>
+  }) => Promise<SuggestResult>
   /** Diagnostic stats — used by the UI to show whether audio is flowing. */
   stats: () => { framesReceived: number; bytesReceived: number; chunksFlushed: number; chunksOk: number; lastError: string }
 }
@@ -116,14 +127,16 @@ interface TransportBackend {
   ready: boolean
   /** Shown in the phone debug log; must never include a key. */
   transcribeUrl: string
-  /** Reachability check before a session; throws with a user-readable message. */
-  probe(): Promise<void>
+  suggestUrl: string
+  /** Reachability check before a session; throws with a user-readable message
+   *  when the backend cannot be used at all. Softer findings go to `report`. */
+  probe(report: (i: TransportIssue) => void): Promise<void>
   transcribe(chunk: Uint8Array): Promise<
     | { ok: true; text: string; utterances: TranscriptUtterance[] }
     | { ok: false; status: number | null; error: string }
   >
   suggest(params: { mode: string; transcript: string; customPrompt?: string; recentSuggestions?: string[] }):
-    Promise<{ ok: true; suggestions: string[] } | { ok: false; error: string }>
+    Promise<SuggestResult>
 }
 
 function workerBackend(workerUrl: string, bearerToken: string): TransportBackend {
@@ -131,6 +144,7 @@ function workerBackend(workerUrl: string, bearerToken: string): TransportBackend
   return {
     ready: !!workerUrl && !!bearerToken,
     transcribeUrl: `${baseHttp}/transcribe`,
+    suggestUrl: `${baseHttp}/suggest`,
     async probe() {
       // Probe /healthz (unauthenticated) to confirm reachability; the bearer
       // is validated by the first /transcribe POST, which gives a clearer
@@ -187,11 +201,12 @@ function workerBackend(workerUrl: string, bearerToken: string): TransportBackend
           body: JSON.stringify({ mode, transcript, customPrompt, recentSuggestions }),
           signal: ctrl.signal,
         })
-        if (!resp.ok) return { ok: false as const, error: `Worker HTTP ${resp.status}` }
-        return (await resp.json()) as { ok: true; suggestions: string[] } | { ok: false; error: string }
+        if (!resp.ok) return { ok: false as const, status: resp.status, error: `Worker HTTP ${resp.status}` }
+        const json = (await resp.json()) as { ok: true; suggestions: string[] } | { ok: false; error: string }
+        return json.ok ? json : { ok: false as const, status: resp.status, error: json.error }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
-        return { ok: false as const, error: msg }
+        return { ok: false as const, status: null, error: msg }
       } finally {
         clearTimeout(timer)
       }
@@ -204,9 +219,16 @@ function directBackend(keys: DirectKeys): TransportBackend {
   return {
     ready,
     transcribeUrl: DEEPGRAM_LISTEN_URL,
-    async probe() {
-      // No health endpoint to hit without spending a request; the first chunk
-      // surfaces a bad key with a provider-specific message instead.
+    suggestUrl: suggestUrlFor(keys.llmProvider),
+    async probe(report) {
+      // Not awaited: the session starts at once, and a bad key surfaces within
+      // a second instead of waiting for the first chunk or the first cue.
+      const keyed: Array<[KeyKind, string]> = [['deepgram', keys.deepgramKey], [keys.llmProvider, keys.llmKey]]
+      for (const [kind, key] of keyed) {
+        void checkKey(kind, key).then(r => {
+          if (!r.ok) report({ source: KEY_SOURCE[kind], origin: 'key-check', status: r.status, message: r.error })
+        })
+      }
     },
     async transcribe(chunk) {
       return transcribeDirect(chunk, keys.deepgramKey.trim())
@@ -215,14 +237,13 @@ function directBackend(keys: DirectKeys): TransportBackend {
       const ctrl = new AbortController()
       const timer = setTimeout(() => ctrl.abort(), 12_000)
       try {
-        const r = await suggestDirect({
+        return await suggestDirect({
           provider: keys.llmProvider,
           apiKey: keys.llmKey.trim(),
           systemPrompt: buildSystemPrompt({ mode, customPrompt, recentSuggestions }),
           transcript,
           signal: ctrl.signal,
         })
-        return r.ok ? r : { ok: false as const, error: r.error }
       } finally {
         clearTimeout(timer)
       }
@@ -258,7 +279,7 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
   const ready = backend.ready
 
   let onTranscriptCb: ((e: TranscriptEvent) => void) | null = null
-  let onErrorCb: ((msg: string) => void) | null = null
+  let onIssueCb: ((i: TransportIssue) => void) | null = null
   let pending = new Uint8Array(0)
   let inFlight = false
   let active = false
@@ -306,9 +327,7 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
           status: result.status, ms: Date.now() - startedAt, ok: false,
           error: result.error, bytes: chunk.byteLength,
         })
-        onErrorCb?.(result.status === null
-          ? `transcribe network error: ${result.error.slice(0, 80)}`
-          : `transcribe HTTP ${result.status}: ${result.error.slice(0, 80)}`)
+        onIssueCb?.({ source: 'stt', origin: 'chunk', status: result.status, message: result.error })
         return
       }
       chunksOk += 1
@@ -325,12 +344,13 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
       // of defence so a surprise never wedges `inFlight`.
       const msg = err instanceof Error ? err.message : String(err)
       lastError = `network: ${msg.slice(0, 70)}`
+      const error = `Network failure: ${msg.slice(0, 120)}`
       logSink?.({
         ts: startedAt, url, method: 'POST',
         status: null, ms: Date.now() - startedAt, ok: false,
-        error: `Network failure: ${msg.slice(0, 120)}`, bytes: chunk.byteLength,
+        error, bytes: chunk.byteLength,
       })
-      onErrorCb?.(`transcribe network error: ${msg.slice(0, 80)}`)
+      onIssueCb?.({ source: 'stt', origin: 'chunk', status: null, message: error })
     } finally {
       inFlight = false
     }
@@ -338,13 +358,13 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
 
   return {
     ready,
-    async startMicSession(onTranscript, onError) {
+    async startMicSession(onTranscript, onIssue) {
       if (!ready) {
         throw new Error(notReadyMessage)
       }
-      await backend.probe()
       onTranscriptCb = onTranscript
-      onErrorCb = onError
+      onIssueCb = onIssue
+      await backend.probe(i => onIssueCb?.(i))
       pending = new Uint8Array(0)
       selfFrames = 0
       otherFrames = 0
@@ -375,14 +395,21 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
       active = false
       await flush(true)
       onTranscriptCb = null
-      onErrorCb = null
+      onIssueCb = null
     },
     stats() {
       return { framesReceived, bytesReceived, chunksFlushed, chunksOk, lastError }
     },
     async requestSuggestions({ mode, transcript, customPrompt, recentSuggestions }) {
-      if (!ready) return { ok: false as const, error: notReadyMessage }
-      return backend.suggest({ mode, transcript, customPrompt, recentSuggestions })
+      if (!ready) return { ok: false as const, status: null, error: notReadyMessage }
+      const startedAt = Date.now()
+      const result = await backend.suggest({ mode, transcript, customPrompt, recentSuggestions })
+      logSink?.({
+        ts: startedAt, url: backend.suggestUrl, method: 'POST',
+        status: result.ok ? 200 : result.status, ms: Date.now() - startedAt, ok: result.ok,
+        error: result.ok ? undefined : result.error,
+      })
+      return result
     },
   }
 }
