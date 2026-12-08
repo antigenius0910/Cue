@@ -52,4 +52,9 @@ tests/screenshots-regression/
 *.njsproj
 *.sln
 *.sw?
-worker-template/.dev.vars
+
+# Secrets. *.local above already covers .env.local, .env.*.local and
+# dev-log.local (conversation transcripts). See tests/secrets.test.ts.
+.dev.vars
+.wrangler/
+.claude/settings.local.json

@@ -14,6 +14,7 @@
 // user's own phone that is the intended model, and it is disclosed in the
 // mic/network permission text.
 
+import { devLog } from './dev-log'
 import { MODES, type ModeId } from './modes'
 
 export type LlmProvider = 'anthropic' | 'openai'
@@ -30,9 +31,17 @@ export const ANTHROPIC_ORIGIN = 'https://api.anthropic.com'
 export const OPENAI_ORIGIN = 'https://api.openai.com'
 export const PROVIDER_ORIGINS = [DEEPGRAM_ORIGIN, ANTHROPIC_ORIGIN, OPENAI_ORIGIN] as const
 
+// Speech model and language are build-time settings (see .env). The
+// defaults are upstream's: nova-2, and no language param, which Deepgram
+// treats as English.
+const STT_MODEL = import.meta.env.VITE_STT_MODEL || 'nova-2'
+const STT_LANGUAGE = import.meta.env.VITE_STT_LANGUAGE
+  ? `&language=${encodeURIComponent(import.meta.env.VITE_STT_LANGUAGE)}`
+  : ''
+
 // Same params the Worker sends: diarize + utterances give per-speaker turns.
 export const DEEPGRAM_LISTEN_URL =
-  `${DEEPGRAM_ORIGIN}/v1/listen?model=nova-2&punctuate=true&diarize=true&utterances=true&smart_format=true`
+  `${DEEPGRAM_ORIGIN}/v1/listen?model=${encodeURIComponent(STT_MODEL)}${STT_LANGUAGE}&punctuate=true&diarize=true&utterances=true&smart_format=true`
 export const ANTHROPIC_MESSAGES_URL = `${ANTHROPIC_ORIGIN}/v1/messages`
 export const OPENAI_CHAT_URL = `${OPENAI_ORIGIN}/v1/chat/completions`
 
@@ -177,7 +186,10 @@ export async function suggestDirect(
   fetchImpl: FetchLike = fetch,
 ): Promise<SuggestResult> {
   const { provider, apiKey, systemPrompt, transcript, signal } = params
-  const userContent = provider === 'anthropic'
+  // A role-labelled transcript ("ME: …" / "THEM: …") carries both voices, so
+  // it must not be introduced as the other person's alone.
+  const labelled = /^(ME|THEM): /.test(transcript)
+  const userContent = provider === 'anthropic' && !labelled
     ? `Recent conversation transcript (the other person's voice):\n\n"${transcript}"\n\nSuggestions:`
     : `Recent conversation transcript:\n\n"${transcript}"\n\nSuggestions:`
   const req: { url: string; init: RequestInit } = provider === 'anthropic'
@@ -214,12 +226,17 @@ export async function suggestDirect(
     const resp = await fetchImpl(req.url, req.init)
     if (!resp.ok) {
       const txt = await resp.text().catch(() => '')
+      devLog('provider-error', { provider, status: resp.status, body: txt.slice(0, 400) })
       return { ok: false, status: resp.status, error: explainProviderHttp(provider, resp.status, txt) }
     }
     const json = (await resp.json()) as {
       content?: Array<{ text?: string }>
       choices?: Array<{ message?: { content?: string } }>
+      usage?: Record<string, unknown>
     }
+    // Token counts as billed, so a session's cost can be read off the dev log
+    // instead of estimated from character counts.
+    devLog('usage', { provider, usage: json.usage })
     const text = provider === 'anthropic'
       ? (json.content?.[0]?.text ?? '')
       : (json.choices?.[0]?.message?.content ?? '')

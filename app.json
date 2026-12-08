@@ -1,10 +1,10 @@
 {
-  "package_id": "com.philtullai.cue",
+  "package_id": "com.antigenius0910.conflictcoach",
   "edition": "202601",
   "name": "Cue",
-  "version": "0.5.0",
-  "min_app_version": "2.2.5",
-  "min_sdk_version": "0.0.10",
+  "version": "0.5.2",
+  "min_app_version": "2.2.10",
+  "min_sdk_version": "0.0.16",
   "entrypoint": "index.html",
   "permissions": [
     {
@@ -17,8 +17,7 @@
       "whitelist": [
         "https://api.deepgram.com",
         "https://api.anthropic.com",
-        "https://api.openai.com",
-        "https://cue-worker.tullaipsu.workers.dev"
+        "https://api.openai.com"
       ]
     }
   ],

@@ -34,6 +34,7 @@ interface FakeBridge {
   // Captured handlers — call these from the test to simulate input.
   invokeTap: (src?: string) => void
   invokeDoubleTap: (src?: string) => void
+  exitCalls: () => number
   invokeForeground: () => void
   // State spies — reads what the runtime got asked to do.
   lastRender: () => string
@@ -47,6 +48,7 @@ function createFakeBridge(initialBattery: number | undefined = 80): FakeBridge {
   let doubleTapHandler: ((src: string) => void) | null = null
   let foregroundHandler: (() => void) | null = null
   let lastRendered = ''
+  let exits = 0
   let mic = false
   let battery = initialBattery
   const storage: Record<string, string> = {}
@@ -59,7 +61,7 @@ function createFakeBridge(initialBattery: number | undefined = 80): FakeBridge {
     onForeground: h => { foregroundHandler = h },
     startMic: async () => { mic = true; return true },
     stopMic: async () => { mic = false },
-    exitApp: async () => {},
+    exitApp: async () => { exits += 1 },
     getStorage: async k => storage[k] ?? '',
     setStorage: async (k, v) => { storage[k] = v; return true },
     getBatteryLevel: async () => battery,
@@ -68,6 +70,7 @@ function createFakeBridge(initialBattery: number | undefined = 80): FakeBridge {
     runtime,
     invokeTap: (src = 'glasses') => tapHandler?.(src),
     invokeDoubleTap: (src = 'glasses') => doubleTapHandler?.(src),
+    exitCalls: () => exits,
     invokeForeground: () => foregroundHandler?.(),
     lastRender: () => lastRendered,
     micActive: () => mic,
@@ -210,16 +213,29 @@ describe('Cue plugin with mocked bridge', () => {
     expect(fake.lastRender()).toMatch(/○15%/)
   })
 
-  it('double-tap on glasses while mic off cycles modes', async () => {
-    await bootMocked({
-      'cue:privacy-agreed:v1': '1',
-      'cue:mode:v1': 'date',
-    })
-    expect(fake.lastRender()).toMatch(/DATE/)
-    fake.invokeDoubleTap('glasses')
-    await new Promise(r => setTimeout(r, 20))
-    // Date is the first mode; cycling should land on Argue calm next.
-    expect(fake.lastRender()).toMatch(/ARGUE CALM/)
+  it('double-tap exits from the glasses or the ring, and never changes mode', async () => {
+    for (const source of ['glasses', 'ring']) {
+      await bootMocked({
+        'cue:privacy-agreed:v1': '1',
+        'cue:mode:v1': 'date',
+      })
+      expect(fake.lastRender()).toMatch(/DATE/)
+      fake.invokeDoubleTap(source)
+      await new Promise(r => setTimeout(r, 20))
+      expect(fake.exitCalls(), source).toBe(1)
+      expect(fake.lastRender()).toMatch(/DATE/)
+    }
+  })
+
+  it('double-tap while the mic is live turns the mic off, then exits', async () => {
+    await bootMocked({ 'cue:privacy-agreed:v1': '1' })
+    fake.invokeTap('glasses')
+    await new Promise(r => setTimeout(r, 40))
+    expect(fake.lastRender()).toMatch(/LIVE/)
+    fake.invokeDoubleTap('ring')
+    await new Promise(r => setTimeout(r, 40))
+    expect(fake.exitCalls()).toBe(1)
+    expect(fake.lastRender()).toMatch(/mic off/)
   })
 
   it('foreground re-paints (covers the FOREGROUND_ENTER path)', async () => {
