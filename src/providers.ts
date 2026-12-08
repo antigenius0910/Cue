@@ -232,7 +232,11 @@ export async function suggestDirect(
     const json = (await resp.json()) as {
       content?: Array<{ text?: string }>
       choices?: Array<{ message?: { content?: string } }>
+      usage?: Record<string, unknown>
     }
+    // Token counts as billed, so a session's cost can be read off the dev log
+    // instead of estimated from character counts.
+    devLog('usage', { provider, usage: json.usage })
     const text = provider === 'anthropic'
       ? (json.content?.[0]?.text ?? '')
       : (json.choices?.[0]?.message?.content ?? '')
