@@ -3,8 +3,8 @@
 // See ~/Documents/Pulse/ROADMAP.md § "Plan: Cue" for the full plan.
 
 import { connectEvenRuntime, connectFailure, type EvenRuntime, type InputSource, type SwipeDir } from './even'
-import { DEFAULT_MODE, MODES, type Mode, type ModeId, modeById, nextMode } from './modes'
-import { nextMockExchange, nextMockProactiveTopics, resetMock } from './mock'
+import { DEFAULT_MODE, MODES, type Mode, type ModeId, modeById } from './modes'
+import { nextMockExchange, resetMock } from './mock'
 import {
   DEFAULT_IDLE_AUTO_PAUSE_MIN,
   DEFAULT_WEARER_SPEAKER_ID,
@@ -62,7 +62,6 @@ let micOn = false
 let agreedToPrivacy = false
 let lastTranscript = ''
 let suggestions: string[] = []
-let proactiveActive = false // true when user just ring-tapped for topics
 let mockTimer: number | null = null
 // Single tick while mic is on — handles the silence-based suggestion
 // trigger, idle auto-pause, battery refresh, and stats-line repaint.
@@ -510,7 +509,7 @@ function renderGlasses(): string {
     }
     idleLines.push(`${isRealMode ? '◎ live' : '◌ mock'} ready`)
     idleLines.push('[tap] start mic')
-    idleLines.push('[2x] cycle mode')
+    idleLines.push('[2x] exit')
     return idleLines.join('\n')
   }
   // Live view. Everything must fit the lens without scrolling: the text
@@ -535,7 +534,7 @@ function renderGlasses(): string {
     // Mock mode + early frames before any conversation turn lands.
     heard.push(trunc(lastTranscript, LINE_WIDTH))
   } else {
-    heard.push(proactiveActive ? 'Fresh topics:' : 'Listening…')
+    heard.push('Listening…')
   }
   // Transport failure banner. Deliberately NOT gated on showDebugOverlay:
   // this is the difference between "nobody is talking" and "your key expired",
@@ -586,7 +585,7 @@ function renderGlasses(): string {
 
 async function paint(): Promise<void> {
   if (!even) return
-  const tag = !agreedToPrivacy ? 'gate' : !micOn ? 'idle' : proactiveActive ? 'proactive' : 'live'
+  const tag = !agreedToPrivacy ? 'gate' : !micOn ? 'idle' : 'live'
   // eslint-disable-next-line no-console
   console.log(`[cue:state] mode=${currentMode} mic=${micOn ? 'on' : 'off'} stage=${tag} suggestions=${suggestions.length}`)
   const frame = renderGlasses()
@@ -612,26 +611,10 @@ function stopMockTimer(): void {
 
 async function runMockTick(): Promise<void> {
   if (!micOn) return
-  if (proactiveActive) return // ring-tap-driven topics override the reactive cycle until cleared
   const next = nextMockExchange(currentMode)
   lastTranscript = next.transcript
   suggestions = next.suggestions
   await paint()
-}
-
-async function showProactiveTopics(): Promise<void> {
-  if (!micOn) return
-  const mode = modeById(currentMode)
-  if (!mode.proactiveSupported) return
-  proactiveActive = true
-  lastTranscript = '' // hide transcript area while showing fresh topics
-  suggestions = nextMockProactiveTopics(currentMode)
-  await paint()
-  // Auto-clear after 12s and resume reactive cycle.
-  window.setTimeout(() => {
-    proactiveActive = false
-    void paint()
-  }, 12_000)
 }
 
 // --- input handlers ---
@@ -642,7 +625,6 @@ async function toggleMic(): Promise<void> {
   suggestions = []
   lastTranscript = ''
   liveTranscript = ''
-  proactiveActive = false
   if (micOn) {
     // User re-engaged after auto-pause — clear the stale notice.
     autoPausedReason = ''
@@ -980,13 +962,6 @@ async function maybeRequestSuggestions(): Promise<void> {
 const RECENT_SUGGESTIONS_CAP = 12
 const recentSuggestionsRing: string[] = []
 
-async function cycleMode(): Promise<void> {
-  currentMode = nextMode(currentMode)
-  await setMode(currentMode)
-  renderModeList()
-  await paint()
-}
-
 function onTap(_src: InputSource): void {
   if (!agreedToPrivacy) return // require phone-side opt-in first
   if (!micOn) {
@@ -997,27 +972,17 @@ function onTap(_src: InputSource): void {
   void toggleMic()
 }
 
-function onDoubleTap(source: InputSource): void {
-  if (!agreedToPrivacy) {
-    if (even) void even.exitApp()
-    return
-  }
-  if (!micOn) {
-    // Idle: cycle mode regardless of source.
-    void cycleMode()
-    return
-  }
-  // Mic on, ring 2x = proactive topics; glasses 2x = exit (stops mic too).
-  if (source === 'ring') {
-    void showProactiveTopics()
-    return
-  }
-  if (even) {
-    micOn = false
-    stopMockTimer()
-    stopMicTick()
-    void even.exitApp()
-  }
+// Double-tap always leaves the app, from the glasses or the ring, mic on
+// or off. Upstream cycled modes on an idle double-tap and reserved the ring
+// for "fresh topics" while live, which left the ring with no way out and
+// let a stray double-tap silently swap the coach for another mode. Modes
+// are chosen on the phone.
+async function onDoubleTap(_source: InputSource): Promise<void> {
+  if (!even) return
+  // Going through toggleMic stops the mic, flushes the last audio chunk and
+  // saves the session record before the page goes away.
+  if (micOn) await toggleMic()
+  await even.exitApp()
 }
 
 function onSwipe(dir: SwipeDir): void {
