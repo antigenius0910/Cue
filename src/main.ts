@@ -3,6 +3,15 @@
 // See ~/Documents/Pulse/ROADMAP.md § "Plan: Cue" for the full plan.
 
 import { connectEvenRuntime, connectFailure, type EvenRuntime, type InputSource, type SwipeDir } from './even'
+import { summarizeDirections } from './audio-role'
+import {
+  type AttributionStats,
+  attribute,
+  emptyAttributionStats,
+  mixOver,
+  summarizeAttribution,
+  tallyAttribution,
+} from './attribution'
 import { DEFAULT_MODE, MODES, type Mode, type ModeId, modeById } from './modes'
 import { nextMockExchange, resetMock } from './mock'
 import {
@@ -13,6 +22,8 @@ import {
   getMode,
   getShowDebugOverlay,
   getWearerSpeakerId,
+  getDropSelfAudio,
+  getAutoWearer,
   getWorkerToken,
   getWorkerUrl,
   hasAgreedToPrivacy,
@@ -28,6 +39,8 @@ import {
   setShowDebugOverlay,
   setStorageBridge,
   setWearerSpeakerId,
+  setDropSelfAudio,
+  setAutoWearer,
   getDirectKeys,
   setDirectKeys,
   setWorkerToken,
@@ -108,7 +121,13 @@ let autoPausedReason = ''
 
 // v0.4.0 settings — hydrated from storage on bootstrap.
 let showDebugOverlay = false  // diagnostic stats line on glasses
+let dropSelfAudio = false     // v0.6.0: glasses-side wearer frame drop
 let wearerSpeakerId = DEFAULT_WEARER_SPEAKER_ID  // -1 = none / no filter
+// v0.8.0: who spoke each utterance comes from the Even speaker tag over
+// the utterance's span; the picker above is the fallback when the tag
+// says nothing (phone mic) or this is off.
+let autoWearer = true
+let attributionStats: AttributionStats = emptyAttributionStats()
 
 // Live pipeline health, so a failing session is visible instead of silent.
 //
@@ -152,6 +171,16 @@ function clearAlert(source: TransportIssue['source']): void {
 // v0.4.2: when true, the next non-empty utterance's speaker is anchored
 // as wearer + the flag is cleared. Set by phone-side "Calibrate me".
 let calibratingNow = false
+// Short-lived line on the glasses for menu actions (calibration prompt,
+// "got it", why a command did nothing). Cleared by timer.
+let glassesNotice = ''
+let glassesNoticeTimer: number | undefined
+function setGlassesNotice(text: string, ms: number): void {
+  glassesNotice = text
+  if (glassesNoticeTimer !== undefined) window.clearTimeout(glassesNoticeTimer)
+  glassesNoticeTimer = window.setTimeout(() => { glassesNotice = ''; void paint() }, ms)
+  void paint()
+}
 
 // v0.4.3: session-record bookkeeping — captures mic-on → mic-off as
 // one entry in the persisted session-history. Resets on each mic-on.
@@ -313,7 +342,13 @@ root.innerHTML = `
 
         <hr style="border: 0; border-top: 1px solid #eee; margin: .5rem 0;" />
 
-        <label>Which speaker is you?
+        <label style="display: flex; align-items: center; gap: .5rem; cursor: pointer;">
+          <input id="auto-wearer" type="checkbox" />
+          Spot my voice with the glasses' speaker tag (recommended)
+        </label>
+        <p style="color: #7b7b7b; font-size: .85em; margin: 0;">On by default. The Even app tags each audio frame as you or someone else; Cue lines that up with what Deepgram heard, so your lines show as "(you)" and stay out of the suggestion prompt without any setup. Utterances the tag cannot place fall back to the picker below. The diagnostic overlay's "who" line counts each verdict.</p>
+
+        <label>Which speaker is you? (fallback)
           <select id="wearer-speaker-id" style="padding: .35rem; margin-left: .5rem; max-width: 100%; box-sizing: border-box;">
             <option value="-1">None / auto-detect (don't filter)</option>
             <option value="0">Speaker A is me</option>
@@ -322,12 +357,20 @@ root.innerHTML = `
             <option value="3">Speaker D is me</option>
           </select>
         </label>
-        <p style="color: #7b7b7b; font-size: .85em; margin: 0;">When set, your own speech is shown but excluded from the suggestion prompt — Cue suggests responses TO the other person, not echoes of you. Watch the glasses for [A]/[B]/etc labels in a real conversation, then pick yours.</p>
+        <p style="color: #7b7b7b; font-size: .85em; margin: 0;">Used when the speaker tag is off or absent (phone mic). Deepgram numbers speakers afresh in every 2.5 s chunk, so "Speaker A" is whoever spoke first in each chunk; this is a rough filter, not an identity. Watch the glasses for [A]/[B]/etc labels, then pick yours.</p>
         <p id="wearer-status" style="color: #2a2; font-size: .85em; min-height: 1.2em; margin: 0;"></p>
 
         <button id="calibrate-me" type="button" style="padding: .35rem .7rem; cursor: pointer; max-width: 220px; margin-top: .25rem;">Calibrate me (one-tap)</button>
         <p style="color: #7b7b7b; font-size: .85em; margin: 0;">Tap, put on glasses, say "this is me" — the next utterance Deepgram detects becomes your speaker ID. Replaces the dropdown above.</p>
         <p id="calibrate-status" style="color: #2a2; font-size: .85em; min-height: 1.2em; margin: 0;"></p>
+
+        <hr style="border: 0; border-top: 1px solid #eee; margin: .5rem 0;" />
+
+        <label style="display: flex; align-items: center; gap: .5rem; cursor: pointer;">
+          <input id="drop-self-audio" type="checkbox" />
+          Skip my own voice at the glasses (experimental)
+        </label>
+        <p style="color: #7b7b7b; font-size: .85em; margin: 0;">The Even app tags each audio frame as you or someone else from the glasses' direction sensor. When on, frames tagged as you are never sent for transcription, so your lines vanish from the transcript and the speaker picker above becomes a fallback. Off by default: if the tag is wrong, the other person goes missing instead. Check the diagnostic overlay's role counts before trusting it.</p>
       </div>
     </section>
 
@@ -401,13 +444,30 @@ const wearerSpeakerSelect = document.querySelector<HTMLSelectElement>('#wearer-s
 const wearerStatus = document.querySelector<HTMLParagraphElement>('#wearer-status')!
 const calibrateBtn = document.querySelector<HTMLButtonElement>('#calibrate-me')!
 const calibrateStatus = document.querySelector<HTMLParagraphElement>('#calibrate-status')!
+const dropSelfAudioInput = document.querySelector<HTMLInputElement>('#drop-self-audio')!
+const autoWearerInput = document.querySelector<HTMLInputElement>('#auto-wearer')!
 
-calibrateBtn.addEventListener('click', async () => {
+autoWearerInput.addEventListener('change', async () => {
+  autoWearer = autoWearerInput.checked
+  await setAutoWearer(autoWearer)
+})
+
+dropSelfAudioInput.addEventListener('change', async () => {
+  dropSelfAudio = dropSelfAudioInput.checked
+  await setDropSelfAudio(dropSelfAudio)
+})
+
+async function beginCalibration(): Promise<void> {
   await setCalibrating(true)
   calibratingNow = true
   calibrateStatus.style.color = '#2a2'
   calibrateStatus.textContent = 'Listening for your voice — say "this is me" within ~10s.'
   window.setTimeout(() => { calibrateStatus.textContent = '' }, 12_000)
+  setGlassesNotice(micOn ? 'Calibrating: say "this is me"' : 'Calibrating: tap for mic, say "this is me"', 12_000)
+}
+
+calibrateBtn.addEventListener('click', async () => {
+  await beginCalibration()
 })
 
 showDebugOverlayInput.addEventListener('change', async () => {
@@ -479,6 +539,7 @@ const MODE_BULLET: Record<ModeId, string> = {
   sting: '▲',
   listen: '●',
   interview: '▣',
+  trivia: '◈',
   custom: '◆',
 }
 
@@ -521,6 +582,10 @@ function renderGlasses(): string {
       idleLines.push(autoPausedReason)
       idleLines.push('')
     }
+    if (glassesNotice) {
+      idleLines.push(glassesNotice)
+      idleLines.push('')
+    }
     idleLines.push(`${isRealMode ? '◎ live' : '◌ mock'} ready`)
     idleLines.push('[tap] start mic')
     idleLines.push('[2x] exit')
@@ -537,7 +602,7 @@ function renderGlasses(): string {
   pruneTurns(conversation, Date.now())
   const turn = conversation[conversation.length - 1]
   if (turn) {
-    const youMarker = turn.speaker === wearerSpeakerId ? ' (you)' : ''
+    const youMarker = turn.wearer ? ' (you)' : ''
     // Keep the tail: a long turn must show the words just spoken, not
     // freeze on its opening words.
     const prefix = rolesAvailable
@@ -565,6 +630,12 @@ function renderGlasses(): string {
   if (showDebugOverlay && isRealMode && transport) {
     const s = transport.stats()
     heard.push(`audio frames=${s.framesReceived} chunks=${s.chunksFlushed}/${s.chunksOk}ok`)
+    if (even) {
+      const a = even.getAudioStats()
+      heard.push(`mic=${even.getMicSource() ?? 'none'} self=${a.self} other=${a.other} unk=${a.unknown} dropped=${a.dropped}`)
+      heard.push(`dir ${summarizeDirections(even.getDirectionStats())}`)
+      heard.push(`who ${summarizeAttribution(attributionStats)}`)
+    }
     if (s.lastError) {
       heard.push(`err: ${s.lastError}`)
     }
@@ -583,7 +654,7 @@ function renderGlasses(): string {
       lines.length = Math.min(lines.length, 1 + CUSTOM_CUE_MAX_LINES + 1)
     }
     shown.forEach((s, i) => {
-      const label = emphasizeFirstWord(s)
+      const label = mode.emphasizeFirstWord ? emphasizeFirstWord(s) : s.trim()
       const prefix = `${i + 1}.${bullet} `
       const wrapped = wrapWords(label, LINE_WIDTH - prefix.length, SUGGESTION_MAX_LINES)
       wrapped.forEach((ln, j) => {
@@ -725,6 +796,7 @@ async function startRealSession(): Promise<void> {
   lastSuggestionAt = 0
   alerts.clear()
   consecutiveChunkFailures = 0
+  attributionStats = emptyAttributionStats()
   // Transport now uses chunked HTTP POST instead of WebSocket (the WebView
   // blocks outbound WS handshakes — see transport.ts header comment).
   // startMicSession throws on worker-unreachable / probe-failed; bad keys and
@@ -748,7 +820,7 @@ async function startRealSession(): Promise<void> {
   // sendAudioFrame; transport buffers and POSTs every CHUNK_MS.
   const ok = await even.startMic((frame, role) => {
     transport?.sendAudioFrame(frame, devRole(role))
-  })
+  }, { dropSelf: dropSelfAudio })
   if (!ok) {
     lastTranscript = '(mic permission denied)'
     isRealMode = false
@@ -771,31 +843,16 @@ function onTranscriptFrame(e: TranscriptEvent): void {
   // [A]/[B] labels and exclude the wearer's own words from the suggestion
   // prompt. Falls back to whole-chunk text when the worker / Deepgram
   // didn't return utterances (older worker or single-speaker chunk).
-  //
-  // Fork: when the glasses tag who is talking, trust that over Deepgram.
-  // Deepgram diarizes each 2.5s chunk in isolation, so its speaker ids
-  // restart at 0 every chunk and carry no identity across chunks. The
-  // glasses' tag does, at the cost of labelling a chunk as one speaker.
-  rolesAvailable = e.selfShare !== null
-  const turns = e.selfShare !== null
-    ? (e.text.trim().length > 0
-        ? [{ speaker: e.selfShare >= SELF_SHARE_THRESHOLD ? ROLE_ME : ROLE_THEM, text: tidyCjk(e.text.trim()) }]
-        : [])
-    : e.utterances && e.utterances.length > 0
-      ? e.utterances.map(u => ({ speaker: u.speaker, text: u.text }))
-      : (e.text.trim().length > 0 ? [{ speaker: 0, text: e.text.trim() }] : [])
-
-  // Accumulate into the conversation (same-speaker turns merge so words
-  // stream in until the speaker actually changes).
-  for (const t of turns) {
-    appendTurn(conversation, t.speaker, t.text, Date.now())
-  }
+  const raw = e.utterances && e.utterances.length > 0
+    ? e.utterances.map(u => ({ speaker: u.speaker, text: u.text, startMs: u.startMs, endMs: u.endMs }))
+    : (e.text.trim().length > 0 ? [{ speaker: 0, text: e.text.trim(), startMs: undefined, endMs: undefined }] : [])
 
   // v0.4.2 calibrate-me: if the user just tapped "Calibrate me" on the
   // phone, anchor the FIRST non-empty speaker we see as wearer + clear
-  // the one-shot flag. Persists to storage so it survives reload.
-  if (calibratingNow && turns.length > 0) {
-    const firstSpeaker = turns[0].speaker
+  // the one-shot flag. Persists to storage so it survives reload. Only
+  // matters for utterances the speaker tag cannot place.
+  if (calibratingNow && raw.length > 0) {
+    const firstSpeaker = raw[0].speaker
     wearerSpeakerId = firstSpeaker
     calibratingNow = false
     void setWearerSpeakerId(firstSpeaker)
@@ -807,6 +864,30 @@ function onTranscriptFrame(e: TranscriptEvent): void {
       calibrateStatus.textContent = `Got it — Speaker ${speakerLabel(firstSpeaker)} is you.`
       window.setTimeout(() => { calibrateStatus.textContent = '' }, 5_000)
     }
+    setGlassesNotice(`Got it: Speaker ${speakerLabel(firstSpeaker)} is you`, 5_000)
+  }
+
+  // Fork: while the glasses tag who is talking, the chunk's share of
+  // self-tagged audio labels the whole chunk ME or THEM. That threshold was
+  // tuned on real glasses. Upstream's per-utterance verdict is not yet, so
+  // it only feeds the overlay's "who" tally, for comparison in the field.
+  // Untagged chunks (phone mic, older hosts) fall back to the picker's
+  // Deepgram id.
+  if (autoWearer) for (const u of raw) tallyAttribution(attributionStats, attribute(u, e.roles, e.chunkMs))
+  const mix = mixOver(e.roles, 0, e.chunkMs)
+  const taggedMs = mix.self + mix.other
+  rolesAvailable = autoWearer && taggedMs > 0
+  const chunkIsMe = taggedMs > 0 && mix.self / taggedMs >= SELF_SHARE_THRESHOLD
+  const turns = rolesAvailable
+    ? (e.text.trim().length > 0
+        ? [{ speaker: chunkIsMe ? ROLE_ME : ROLE_THEM, text: tidyCjk(e.text.trim()), wearer: chunkIsMe }]
+        : [])
+    : raw.map(u => ({ speaker: u.speaker, text: u.text, wearer: wearerSpeakerId >= 0 && u.speaker === wearerSpeakerId }))
+
+  // Accumulate into the conversation (same-speaker turns merge so words
+  // stream in until the speaker actually changes).
+  for (const t of turns) {
+    appendTurn(conversation, t.speaker, t.text, Date.now(), t.wearer)
   }
 
   // Build the rolling LLM-context buffer EXCLUDING the wearer's lines
@@ -833,7 +914,7 @@ function onTranscriptFrame(e: TranscriptEvent): void {
     void maybeRequestSuggestions()
   } else if (e.isFinal) {
     const otherLines = turns
-      .filter(t => wearerSpeakerId < 0 || t.speaker !== wearerSpeakerId)
+      .filter(t => !t.wearer)
       .map(t => t.text)
       .join(' ')
     if (otherLines.trim().length > 0) {
@@ -925,10 +1006,9 @@ async function maybeRequestSuggestions(): Promise<void> {
       transcript: liveTranscript,
       customPrompt,
       // v0.4.2: send recent suggestions so worker can dedupe — no LLM
-      // re-emitting the same advice 3 times in a row.
-      // A custom prompt names a state ("P6: restate first"); repeating it while
-      // the state holds is correct, so don't ask the model to avoid repeats.
-      recentSuggestions: currentMode === 'custom' ? [] : recentSuggestionsRing.slice(),
+      // re-emitting the same advice 3 times in a row. Trivia opts out: a
+      // repeated question deserves the same answer.
+      recentSuggestions: modeById(currentMode).dedupeSuggestions ? recentSuggestionsRing.slice() : [],
     })
     devLog('suggest', { mode: currentMode, ms: Date.now() - lastSuggestionAt, transcript: lastRequestedTranscript, result })
     if (result.ok) {
@@ -1175,6 +1255,10 @@ async function bootstrap(): Promise<void> {
   // Hydrate v0.4.0 toggles.
   showDebugOverlay = await getShowDebugOverlay()
   showDebugOverlayInput.checked = showDebugOverlay
+  dropSelfAudio = await getDropSelfAudio()
+  dropSelfAudioInput.checked = dropSelfAudio
+  autoWearer = await getAutoWearer()
+  autoWearerInput.checked = autoWearer
   wearerSpeakerId = await getWearerSpeakerId()
   wearerSpeakerSelect.value = String(wearerSpeakerId)
   calibratingNow = await getCalibrating()

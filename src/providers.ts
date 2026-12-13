@@ -54,7 +54,7 @@ export const SAMPLE_RATE = 16000
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
 
-export interface DirectUtterance { speaker: number; text: string; confidence: number }
+export interface DirectUtterance { speaker: number; text: string; confidence: number; startMs?: number; endMs?: number }
 export type TranscribeResult =
   | { ok: true; text: string; utterances: DirectUtterance[] }
   | { ok: false; status: number | null; error: string }
@@ -165,6 +165,12 @@ export async function checkKey(kind: KeyKind, key: string, fetchImpl: FetchLike 
   }
 }
 
+// Deepgram times utterances in seconds from the start of the chunk.
+function utteranceTiming(start: unknown, end: unknown): { startMs?: number; endMs?: number } {
+  if (typeof start !== 'number' || typeof end !== 'number' || !Number.isFinite(start) || !Number.isFinite(end)) return {}
+  return { startMs: Math.round(start * 1000), endMs: Math.round(end * 1000) }
+}
+
 export async function transcribeDirect(
   pcm: Uint8Array,
   deepgramKey: string,
@@ -179,7 +185,7 @@ export async function transcribeDirect(
     const json = (await resp.json()) as {
       results?: {
         channels?: Array<{ alternatives?: Array<{ transcript?: string }> }>
-        utterances?: Array<{ speaker?: number; transcript?: string; confidence?: number }>
+        utterances?: Array<{ speaker?: number; transcript?: string; confidence?: number; start?: number; end?: number }>
       }
     }
     const text = (json.results?.channels?.[0]?.alternatives?.[0]?.transcript ?? '').trim()
@@ -188,6 +194,7 @@ export async function transcribeDirect(
         speaker: typeof u.speaker === 'number' ? u.speaker : 0,
         text: (u.transcript ?? '').trim(),
         confidence: typeof u.confidence === 'number' ? u.confidence : 0,
+        ...utteranceTiming(u.start, u.end),
       }))
       .filter(u => u.text.length > 0)
     return { ok: true, text, utterances }
@@ -202,11 +209,11 @@ export async function transcribeDirect(
  *  "don't repeat these" note from the rolling suggestion list. */
 export function buildSystemPrompt(params: { mode: string; customPrompt?: string; recentSuggestions?: string[] }): string {
   const custom = params.customPrompt?.trim()
-  const modePrompt = MODES.find(m => m.id === (params.mode as ModeId))?.systemPrompt
-    ?? MODES.find(m => m.id === 'date')?.systemPrompt
-    ?? ''
-  const base = custom || modePrompt
-  const recent = (params.recentSuggestions ?? []).filter(s => typeof s === 'string' && s.trim()).slice(-12)
+  const mode = MODES.find(m => m.id === (params.mode as ModeId)) ?? MODES.find(m => m.id === 'date')
+  const base = custom || mode?.systemPrompt || ''
+  const recent = mode?.dedupeSuggestions === false
+    ? []
+    : (params.recentSuggestions ?? []).filter(s => typeof s === 'string' && s.trim()).slice(-12)
   const dedupe = recent.length > 0
     ? `\n\nDO NOT repeat any of these recent suggestions verbatim or near-verbatim — find a different angle:\n${recent.map(s => `- ${s}`).join('\n')}`
     : ''
