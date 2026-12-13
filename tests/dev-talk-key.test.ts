@@ -18,7 +18,6 @@ describe('dev speaker key', () => {
 
   it('passes host roles through untouched until the key is first used', async () => {
     const { devRole } = await load('development')
-    expect(devRole(undefined)).toBeUndefined()
     expect(devRole('unknown')).toBe('unknown')
   })
 
@@ -26,7 +25,6 @@ describe('dev speaker key', () => {
     const { devRole } = await load('development')
     key('keydown')
     expect(devRole('unknown')).toBe('self')
-    expect(devRole(undefined)).toBe('self')
     key('keyup')
     expect(devRole('unknown')).toBe('other')
   })

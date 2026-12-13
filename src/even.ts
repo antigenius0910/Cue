@@ -4,15 +4,32 @@
 // state logs for the regression harness).
 
 import {
+  AudioInputSource,
   CreateStartUpPageContainer,
   RebuildPageContainer,
   EventSourceType,
+  MenuContainerProperty,
+  MenuItemProperty,
   OsEventTypeList,
   TextContainerProperty,
   TextContainerUpgrade,
+  isMenuNameWithinLimit,
+  isValidMenuItemID,
   waitForEvenAppBridge,
 } from '@evenrealities/even_hub_sdk'
 import { devLog } from './dev-log'
+import {
+  type AudioFrameStats,
+  type DirectionStats,
+  type SpeakerRole,
+  directionKeyOf,
+  emptyAudioStats,
+  shouldDeliver,
+  speakerRoleOf,
+  tallyDirection,
+  tallyFrame,
+} from './audio-role'
+import type { MenuSpec } from './menu'
 
 // Audio frame from the SDK's mic capture. Per the SDK README, audio comes
 // as PCM bytes — assumed 16kHz mono 16-bit little-endian (industry-standard
@@ -28,6 +45,12 @@ const HEIGHT = 288
 
 export type InputSource = 'glasses' | 'ring' | 'unknown'
 export type SwipeDir = 'up' | 'down'
+export type MicSource = 'glasses' | 'phone'
+
+export interface MicOptions {
+  // Drop frames the Even app tagged as the wearer before they reach STT.
+  dropSelf?: boolean
+}
 
 export interface EvenRuntime {
   render: (text: string) => Promise<void>
@@ -35,12 +58,20 @@ export interface EvenRuntime {
   onSwipe: (handler: (dir: SwipeDir, source: InputSource) => void) => void
   onDoubleTap: (handler: (source: InputSource) => void) => void
   onForeground: (handler: () => void) => void
-  // Mic capture. Calling startMic emits PCM frames to the registered handler
-  // until stopMic. Caller is responsible for routing frames to STT.
-  // `role` is the Even app's per-frame guess at who is talking ('self' |
-  // 'other' | 'unknown'); undefined on hosts that predate SDK 0.0.14.
-  startMic: (handler: (frame: AudioFrame, role?: string) => void) => Promise<boolean>
+  // Contextual menu (tap-and-hold) selection, by the MenuSpec id passed to
+  // connectEvenRuntime.
+  onMenuSelect: (handler: (itemID: number) => void) => void
+  // Mic capture. Calling startMic emits PCM frames, each with the Even
+  // app's speaker-role tag, to the registered handler until stopMic.
+  // Caller is responsible for routing frames to STT.
+  startMic: (handler: (frame: AudioFrame, role: SpeakerRole) => void, opts?: MicOptions) => Promise<boolean>
   stopMic: () => Promise<void>
+  // Which mic the last startMic opened, null until one succeeds.
+  getMicSource: () => MicSource | null
+  // Per-session frame tally by speaker role, reset on every startMic.
+  getAudioStats: () => AudioFrameStats
+  // Per-session raw direction tag × role tally, reset on every startMic.
+  getDirectionStats: () => DirectionStats
   exitApp: () => Promise<void>
   getStorage: (key: string) => Promise<string>
   setStorage: (key: string, value: string) => Promise<boolean>
@@ -73,9 +104,8 @@ let roleTally: Record<string, number> = {}
 let roleFrames = 0
 let dirMin: number | null = null
 let dirMax: number | null = null
-function probeSpeakerRole(role: string | undefined, direction: number | null | undefined): void {
-  const key = role ?? 'missing'
-  roleTally[key] = (roleTally[key] ?? 0) + 1
+function probeSpeakerRole(role: SpeakerRole, direction: unknown): void {
+  roleTally[role] = (roleTally[role] ?? 0) + 1
   if (typeof direction === 'number') {
     dirMin = dirMin === null ? direction : Math.min(dirMin, direction)
     dirMax = dirMax === null ? direction : Math.max(dirMax, direction)
@@ -93,7 +123,10 @@ function probeSpeakerRole(role: string | undefined, direction: number | null | u
 // failed glasses hookup isn't indistinguishable from a desktop browser preview.
 export let connectFailure = ''
 
-export async function connectEvenRuntime(initial: string): Promise<EvenRuntime | null> {
+export async function connectEvenRuntime(
+  initial: string,
+  menu: readonly MenuSpec[] = [],
+): Promise<EvenRuntime | null> {
   let bridge: Awaited<ReturnType<typeof waitForEvenAppBridge>>
   try {
     bridge = await withTimeout(waitForEvenAppBridge(), BRIDGE_TIMEOUT_MS)
@@ -101,6 +134,20 @@ export async function connectEvenRuntime(initial: string): Promise<EvenRuntime |
     connectFailure = `no Even bridge after ${BRIDGE_TIMEOUT_MS}ms`
     return null
   }
+
+  // A malformed menu makes the firmware reject the whole page, so entries
+  // are filtered through the SDK's own predicates before they are sent.
+  const seen = new Set<number>()
+  const menuItems = menu.filter(m => {
+    const ok = isValidMenuItemID(m.id) && isMenuNameWithinLimit(m.label) && !seen.has(m.id)
+    seen.add(m.id)
+    return ok
+  })
+  const menuObject = menuItems.length > 0
+    ? new MenuContainerProperty({
+      menuItems: menuItems.map(m => new MenuItemProperty({ itemName: m.label, itemID: m.id })),
+    })
+    : undefined
 
   const main = new TextContainerProperty({
     xPosition: 0,
@@ -117,14 +164,14 @@ export async function connectEvenRuntime(initial: string): Promise<EvenRuntime |
   })
 
   const created = await bridge.createStartUpPageContainer(
-    new CreateStartUpPageContainer({ containerTotalNum: 1, textObject: [main] }),
+    new CreateStartUpPageContainer({ containerTotalNum: 1, textObject: [main], menuObject }),
   )
   if (created !== 0) {
     // The SDK allows createStartUpPageContainer once per glasses UI session.
     // A page reload (QR re-scan, Vite HMR) lands here with the startup page
     // already created, so take over the existing page instead of giving up.
     const rebuilt = await bridge.rebuildPageContainer(
-      new RebuildPageContainer({ containerTotalNum: 1, textObject: [main] }),
+      new RebuildPageContainer({ containerTotalNum: 1, textObject: [main], menuObject }),
     )
     if (!rebuilt) {
       connectFailure = `glasses page create failed (code ${created}), rebuild failed`
@@ -146,7 +193,12 @@ export async function connectEvenRuntime(initial: string): Promise<EvenRuntime |
   let swipeHandler: ((dir: SwipeDir, source: InputSource) => void) | null = null
   let doubleTapHandler: ((source: InputSource) => void) | null = null
   let foregroundHandler: (() => void) | null = null
-  let audioHandler: ((frame: AudioFrame, role?: string) => void) | null = null
+  let menuHandler: ((itemID: number) => void) | null = null
+  let audioHandler: ((frame: AudioFrame, role: SpeakerRole) => void) | null = null
+  let dropSelf = false
+  let micSource: MicSource | null = null
+  let audioStats = emptyAudioStats()
+  let directionStats: DirectionStats = new Map()
   // Latest battery push from onDeviceStatusChanged. Push beats poll for
   // freshness and avoids hitting BLE on every tick.
   let cachedBattery: number | undefined
@@ -173,14 +225,25 @@ export async function connectEvenRuntime(initial: string): Promise<EvenRuntime |
   }
 
   bridge.onEvenHubEvent(event => {
-    // Audio frames are pushed via the same onEvenHubEvent channel —
-    // SDK 0.0.10 wraps them as `audioEvent.audioPcm: Uint8Array`. We
-    // hand the raw bytes to the registered handler; transport layer
-    // is responsible for shaping into Deepgram's expected encoding.
-    const audioEvent = event.audioEvent
-    if (audioEvent?.audioPcm && audioHandler) {
-      probeSpeakerRole(audioEvent.speakerRole, audioEvent.direction)
-      audioHandler(audioEvent.audioPcm, audioEvent.speakerRole)
+    // Audio frames are pushed via the same onEvenHubEvent channel as
+    // `audioEvent.audioPcm: Uint8Array`, tagged with the Even app's
+    // speaker-role guess. Raw bytes go to the registered handler; the
+    // transport layer shapes them into Deepgram's expected encoding.
+    const audioEvent = (event as {
+      audioEvent?: { audioPcm?: Uint8Array; speakerRole?: unknown; direction?: unknown }
+    }).audioEvent
+    if (audioEvent?.audioPcm) {
+      const role = speakerRoleOf(audioEvent.speakerRole)
+      const deliver = shouldDeliver(role, dropSelf)
+      tallyFrame(audioStats, role, deliver)
+      tallyDirection(directionStats, directionKeyOf(audioEvent.direction), role)
+      probeSpeakerRole(role, audioEvent.direction)
+      if (deliver && audioHandler) audioHandler(audioEvent.audioPcm, role)
+      return
+    }
+    const menuClick = (event as { menuItemClickEvent?: { itemID?: unknown } }).menuItemClickEvent
+    if (menuClick) {
+      if (typeof menuClick.itemID === 'number') menuHandler?.(menuClick.itemID)
       return
     }
     if (event.textEvent) {
@@ -219,20 +282,38 @@ export async function connectEvenRuntime(initial: string): Promise<EvenRuntime |
     onSwipe(h) { swipeHandler = h },
     onDoubleTap(h) { doubleTapHandler = h },
     onForeground(h) { foregroundHandler = h },
-    async startMic(handler) {
+    onMenuSelect(h) { menuHandler = h },
+    async startMic(handler, opts) {
       audioHandler = handler
+      dropSelf = opts?.dropSelf ?? false
+      audioStats = emptyAudioStats()
+      directionStats = new Map()
+      micSource = null
+      // The glasses mic is the default. A false return there (glasses not
+      // connected) falls back to the phone mic, which has no speaker tags.
       try {
-        const ok = await bridge.audioControl(true)
-        return !!ok
-      } catch {
-        audioHandler = null
-        return false
-      }
+        if (await bridge.audioControl(true, AudioInputSource.Glasses)) {
+          micSource = 'glasses'
+          return true
+        }
+      } catch { /* try the phone mic below */ }
+      try {
+        if (await bridge.audioControl(true, AudioInputSource.Phone)) {
+          micSource = 'phone'
+          return true
+        }
+      } catch { /* both refused */ }
+      audioHandler = null
+      return false
     },
     async stopMic() {
       audioHandler = null
+      micSource = null
       try { await bridge.audioControl(false) } catch { /* ignore */ }
     },
+    getMicSource() { return micSource },
+    getAudioStats() { return { ...audioStats } },
+    getDirectionStats() { return directionStats },
     async exitApp(): Promise<void> { await bridge.shutDownPageContainer(1) },
     async getStorage(key) {
       try { return await bridge.getLocalStorage(key) } catch { return '' }

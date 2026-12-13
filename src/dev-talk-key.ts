@@ -15,6 +15,7 @@
 // unaffected. Real 'self'/'other' tags always win over the key.
 
 import { devLog } from './dev-log'
+import type { SpeakerRole } from './audio-role'
 
 const TALK_KEY = 'AltRight'
 
@@ -22,7 +23,7 @@ let armed = false
 let held = false
 let indicatorEl: HTMLElement | null = null
 
-export function devRole(role: string | undefined): string | undefined {
+export function devRole(role: SpeakerRole): SpeakerRole {
   if (!armed || role === 'self' || role === 'other') return role
   return held ? 'self' : 'other'
 }

@@ -28,12 +28,16 @@ interface FakeRuntime {
   onSwipe: (h: (dir: string, src: string) => void) => void
   onDoubleTap: (h: (src: string) => void) => void
   onForeground: (h: () => void) => void
-  startMic: (h: (frame: Uint8Array) => void) => Promise<boolean>
+  onMenuSelect: (h: (id: number) => void) => void
+  startMic: (h: (frame: Uint8Array, role: string) => void) => Promise<boolean>
   stopMic: () => Promise<void>
   exitApp: () => Promise<void>
   getStorage: (k: string) => Promise<string>
   setStorage: (k: string, v: string) => Promise<boolean>
   getBatteryLevel: () => Promise<number | undefined>
+  getMicSource: () => 'glasses' | 'phone' | null
+  getAudioStats: () => { frames: number; self: number; other: number; unknown: number; dropped: number }
+  getDirectionStats: () => Map<number | 'none', { self: number; other: number; unknown: number }>
 }
 
 interface FakeBridge {
@@ -44,8 +48,8 @@ interface FakeBridge {
   lastRender: () => string
   micActive: () => boolean
   /** Pump one PCM frame to whatever handler main.ts registered via even.startMic. */
-  pumpFrame: (frame: Uint8Array) => void
-  /** Pump a sequence of N frames each `bytes` long. */
+  pumpFrame: (frame: Uint8Array, role?: string) => void
+  /** Pump a sequence of N frames each `bytes` long, all tagged `role` (default: untagged, as on the phone mic). */
   pumpFrames: (count: number, bytes: number, role?: string) => void
 }
 
@@ -53,7 +57,7 @@ function createFakeBridge(initialBattery: number | undefined = 80): FakeBridge {
   let tapHandler: ((src: string) => void) | null = null
   let doubleTapHandler: ((src: string) => void) | null = null
   let foregroundHandler: (() => void) | null = null
-  let frameHandler: ((frame: Uint8Array, role?: string) => void) | null = null
+  let frameHandler: ((frame: Uint8Array, role: string) => void) | null = null
   let lastRendered = ''
   let mic = false
   const battery = initialBattery
@@ -65,7 +69,8 @@ function createFakeBridge(initialBattery: number | undefined = 80): FakeBridge {
     onSwipe: () => {},
     onDoubleTap: h => { doubleTapHandler = h },
     onForeground: h => { foregroundHandler = h },
-    startMic: async (h: (frame: Uint8Array) => void) => {
+    onMenuSelect: () => {},
+    startMic: async (h: (frame: Uint8Array, role: string) => void) => {
       mic = true
       frameHandler = h
       return true
@@ -75,6 +80,9 @@ function createFakeBridge(initialBattery: number | undefined = 80): FakeBridge {
     getStorage: async k => storage[k] ?? '',
     setStorage: async (k, v) => { storage[k] = v; return true },
     getBatteryLevel: async () => battery,
+    getMicSource: () => (mic ? 'glasses' : null),
+    getAudioStats: () => ({ frames: 0, self: 0, other: 0, unknown: 0, dropped: 0 }),
+    getDirectionStats: () => new Map(),
   }
   return {
     runtime,
@@ -83,8 +91,8 @@ function createFakeBridge(initialBattery: number | undefined = 80): FakeBridge {
     invokeForeground: () => foregroundHandler?.(),
     lastRender: () => lastRendered,
     micActive: () => mic,
-    pumpFrame: (frame: Uint8Array) => frameHandler?.(frame),
-    pumpFrames: (count: number, bytes: number, role?: string) => {
+    pumpFrame: (frame: Uint8Array, role = 'unknown') => frameHandler?.(frame, role),
+    pumpFrames: (count: number, bytes: number, role = 'unknown') => {
       for (let i = 0; i < count; i++) {
         // Deterministic non-zero bytes so any byte-count assertion is meaningful.
         const f = new Uint8Array(bytes)
@@ -97,7 +105,7 @@ function createFakeBridge(initialBattery: number | undefined = 80): FakeBridge {
 
 interface FakeFetchOpts {
   /** Per-call utterances to return in order. After exhausted, returns text-only. */
-  utterancesQueue?: Array<Array<{ speaker: number; text: string; confidence?: number }>>
+  utterancesQueue?: Array<Array<{ speaker: number; text: string; confidence?: number; start?: number; end?: number }>>
   /** Suggestions to return on /suggest. Defaults to a static triple. */
   suggestions?: string[]
   /** HTTP status /suggest answers with. Defaults to 200. */
@@ -254,7 +262,9 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     expect(out).not.toMatch(/how was your day/)
   })
 
-  it('excludes wearer text from /suggest transcript', async () => {
+  // Frames pumped without a role are untagged, as on the phone mic, so the
+  // picker's Deepgram id decides here. The v0.8.0 tests below cover the tag.
+  it('marks the wearer with "(you)" and excludes wearer text from /suggest transcript', async () => {
     const calls: FakeFetchOpts['calls'] = []
     installFakeFetch({
       calls,
@@ -370,6 +380,98 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     await new Promise(r => setTimeout(r, 80))
     const after = calls!.filter(c => c.url.endsWith('/transcribe')).length
     expect(after).toBe(1)
+  })
+
+  // Fork contract: the glasses tag labels a whole chunk, not each Deepgram
+  // utterance. Upstream's per-utterance rule (60% self) is only tallied.
+  it('labels a mixed chunk as a whole: ME once 30% of its tagged audio is self', async () => {
+    const calls: FakeFetchOpts['calls'] = []
+    installFakeFetch({
+      calls,
+      utterancesQueue: [
+        [
+          { speaker: 0, text: 'I had a long day', start: 0.1, end: 1.1 },
+          { speaker: 1, text: 'tell me about it', start: 1.4, end: 2.4 },
+        ],
+      ],
+    })
+    await bootMocked({
+      'cue:privacy-agreed:v1': '1',
+      'cue:worker-url:v1': 'https://cue-test.workers.dev',
+      'cue:worker-token:v1': 'test-bearer',
+      'cue:wearer-speaker-id:v1': '-1',
+    })
+    fake.invokeTap('glasses')
+    await new Promise(r => setTimeout(r, 50))
+    // 10_000 bytes = 312.5 ms per frame; the chunk flushes at 80_000 bytes,
+    // so it holds 3 self + 5 other frames: 37.5% self.
+    fake.pumpFrames(3, 10_000, 'self')
+    fake.pumpFrames(5, 10_000, 'other')
+    await new Promise(r => setTimeout(r, 200))
+
+    const out = fake.lastRender()
+    expect(out).toMatch(/\[me\] .*tell me about it/)
+    expect(out).not.toMatch(/\[them\]/)
+    // The wearer talking never arms a cue.
+    expect(calls!.filter(c => c.url.endsWith('/suggest'))).toHaveLength(0)
+  })
+
+  it('trusts the tag over a wrong picker when Deepgram ids restart per chunk', async () => {
+    const calls: FakeFetchOpts['calls'] = []
+    installFakeFetch({
+      calls,
+      utterancesQueue: [
+        // Deepgram calls whoever spoke first speaker 0 in every chunk.
+        [{ speaker: 0, text: 'how was the meeting', start: 0.1, end: 2.3 }],
+        [{ speaker: 0, text: 'it ran long again', start: 0.1, end: 2.3 }],
+      ],
+    })
+    await bootMocked({
+      'cue:privacy-agreed:v1': '1',
+      'cue:worker-url:v1': 'https://cue-test.workers.dev',
+      'cue:worker-token:v1': 'test-bearer',
+      'cue:wearer-speaker-id:v1': '0',  // picker says A is me: wrong for chunk 1
+    })
+    fake.invokeTap('glasses')
+    await new Promise(r => setTimeout(r, 50))
+    fake.pumpFrames(8, 10_000, 'other')
+    await new Promise(r => setTimeout(r, 120))
+    expect(fake.lastRender()).toMatch(/\[them\] how was the meeting/)
+    fake.pumpFrames(8, 10_000, 'self')
+    await new Promise(r => setTimeout(r, 200))
+    expect(fake.lastRender()).toMatch(/\[me\] it ran long again/)
+
+    fake.invokeTap('glasses') // mic off
+    await new Promise(r => setTimeout(r, 50))
+    const suggestCalls = calls!.filter(c => c.url.endsWith('/suggest'))
+    expect(suggestCalls.length).toBeGreaterThanOrEqual(1)
+    const first = (suggestCalls[0]!.body as { transcript: string }).transcript
+    expect(first).toMatch(/^THEM: how was the meeting/)
+  })
+
+  it('v0.8.0: with the tag setting off, self-tagged frames change nothing', async () => {
+    const calls: FakeFetchOpts['calls'] = []
+    installFakeFetch({
+      calls,
+      utterancesQueue: [[{ speaker: 0, text: 'I had a long day today', start: 0.1, end: 2.3 }]],
+    })
+    await bootMocked({
+      'cue:privacy-agreed:v1': '1',
+      'cue:worker-url:v1': 'https://cue-test.workers.dev',
+      'cue:worker-token:v1': 'test-bearer',
+      'cue:wearer-speaker-id:v1': '-1',
+      'cue:auto-wearer:v1': '0',
+    })
+    fake.invokeTap('glasses')
+    await new Promise(r => setTimeout(r, 50))
+    fake.pumpFrames(10, 10_000, 'self')
+    await new Promise(r => setTimeout(r, 200))
+
+    expect(fake.lastRender()).toMatch(/\[A\] I had a long day today/)
+    const suggestCalls = calls!.filter(c => c.url.endsWith('/suggest'))
+    expect(suggestCalls.length).toBeGreaterThanOrEqual(1)
+    const transcript = (suggestCalls[suggestCalls.length - 1]!.body as { transcript: string }).transcript
+    expect(transcript).toMatch(/I had a long day today/)
   })
 
   it('calibrate-me anchors wearer to first detected speaker', async () => {
